@@ -1,0 +1,487 @@
+name: Android CI/CD
+
+on:
+  push:
+    branches: [ main ]
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+# Collapse superseded runs on branches and PRs. Tag runs publish the release
+# artifacts and must never be cancelled by a subsequent push.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+permissions:
+  contents: read
+
+# The signing certificate is read from the decoded keystore by the "Decode Keystore" step
+# (steps.keystore.outputs.signer_sha256), so the verification always matches the secrets
+# this repository actually holds.
+
+# Every job but the two that publish runs on its own runner at the same time. Both publish
+# jobs wait for checks, tests, lint and build.
+# The CI Gradle properties replace the --max-workers=1 that #1011 needed when everything shared one runner.
+jobs:
+  checks:
+    name: Checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          # Spotless ratchetFrom compares against an old commit.
+          fetch-depth: 0
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Use CI Gradle properties
+        run: mkdir -p ~/.gradle && cp .github/ci-gradle.properties ~/.gradle/gradle.properties
+
+      # Read-only: every job writes its own Gradle User Home entry, and the
+      # repository cache is already at its 10 GB cap. This job restores from
+      # the build job's entry instead.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: true
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Check generated Snowball stemmers
+        run: |
+          sh scripts/neuro/gen_snowball.sh
+          git status --porcelain -- app/src/main/java/org/tartarus/snowball
+          test -z "$(git status --porcelain -- app/src/main/java/org/tartarus/snowball)"
+
+      - name: Check Kotlin formatting
+        run: >
+          ./gradlew spotlessCheck
+          --build-cache --stacktrace
+
+  tests:
+    name: Unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Use CI Gradle properties
+        run: mkdir -p ~/.gradle && cp .github/ci-gradle.properties ~/.gradle/gradle.properties
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      # Instrumentation tests are not executed in CI, but they must still
+      # compile: breakage here otherwise lands on main unnoticed.
+      # Only the foss flavor runs: the github flavor is no longer published and its tests
+      # (Discord) doubled this job's time. Three Kotlin compiles share one daemon here and
+      # ran out of 6 GB. This job has no R8 or packaging, so the Gradle daemon gives 2 GB to
+      # the Kotlin daemon within the runner's 16 GB.
+      - name: Run unit tests and compile instrumentation tests
+        run: >
+          ./gradlew :app:testFossDebugUnitTest
+          :app:compileFossDebugAndroidTestKotlin
+          --build-cache --stacktrace
+          -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
+          -Pkotlin.daemon.jvmargs="-Xmx8g -XX:MaxMetaspaceSize=1g"
+
+      - name: Upload unit test reports
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-test-reports
+          path: app/build/reports/tests/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Use CI Gradle properties
+        run: mkdir -p ~/.gradle && cp .github/ci-gradle.properties ~/.gradle/gradle.properties
+
+      # Read-only for the same reason as the checks job. Lint is never the
+      # slowest job, so re-downloading its own dependencies costs no wall time.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: true
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Lint FOSS release
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: >
+          ./gradlew :app:lintFossRelease
+          --build-cache --stacktrace
+
+      - name: Lint GitHub release
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: >
+          ./gradlew :app:lintGithubRelease
+          --build-cache --stacktrace
+
+  # "Build APK" is the required status check in the Protect Main ruleset.
+  build:
+    name: Build APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Use CI Gradle properties
+        run: mkdir -p ~/.gradle && cp .github/ci-gradle.properties ~/.gradle/gradle.properties
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Decode Keystore
+        id: keystore
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 || secrets.SIGNING_KEY || secrets.KEYSTORE_B64 || secrets.KEYSTORE_BASE64 || secrets.BASE_64_SIGNING_KEY }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || secrets.KEY_STORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS || secrets.ALIAS }}
+        run: |
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > release.keystore
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Release keystore decoded."
+            sha=$(keytool -list -v -keystore release.keystore -storepass "$STORE_PASSWORD" ${KEY_ALIAS:+-alias "$KEY_ALIAS"} 2>/dev/null | grep -m1 'SHA256:' | awk '{print $2}' | tr -d ':' | tr 'A-F' 'a-f')
+            if [ -n "$sha" ]; then echo "signer_sha256=$sha" >> "$GITHUB_OUTPUT"; echo "Release certificate SHA-256: $sha"; fi
+          elif [ "${GITHUB_REF#refs/tags/v}" != "$GITHUB_REF" ]; then
+            # A tag build publishes to GitHub Releases and IzzyOnDroid. Without
+            # the keystore, app/build.gradle.kts falls back to signingConfig =
+            # null and produces UNSIGNED APKs, which cannot be installed and
+            # would break the update path for every existing user.
+            echo "::error::RELEASE_KEYSTORE_BASE64 is unavailable for a tag build. Refusing to publish unsigned APKs."
+            exit 1
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "Release keystore secret is not available. Continuing with an unsigned CI build."
+          fi
+
+      # Regular runs build the FOSS release APKs; the GitHub flavor is published from tags only.
+      # Two release Kotlin compiles share one daemon and ran out of 6 GB. Gradle keeps 6 GB for R8
+      # and packaging, so Kotlin gets 7 GB, leaving room within the runner's 16 GB.
+      - name: Build CI APKs
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: >
+          ./gradlew :app:assembleFossRelease
+          ${{ github.event_name == 'pull_request' && '-Pvimo.prBuild=true' || '' }}
+          --build-cache --stacktrace
+          -Pkotlin.daemon.jvmargs="-Xmx7g -XX:MaxMetaspaceSize=1g"
+        env:
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || secrets.KEY_STORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS || secrets.ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          LASTFM_API_SECRET: ${{ secrets.LASTFM_API_SECRET }}
+
+      - name: Build release APKs
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: >
+          ./gradlew :app:assembleFossRelease
+          --build-cache --stacktrace
+          -Pkotlin.daemon.jvmargs="-Xmx7g -XX:MaxMetaspaceSize=1g"
+        env:
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || secrets.KEY_STORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS || secrets.ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          LASTFM_API_SECRET: ${{ secrets.LASTFM_API_SECRET }}
+
+      # The github and foss APKs must carry nothing of the auth flavor: no auth class, no cookie
+      # vocabulary in any dex, no auth string in resources.arsc.
+      - name: Check auth flavor isolation
+        run: >
+          python3 .github/scripts/auth_isolation_gate.py
+          $(find app/build/outputs/apk/github app/build/outputs/apk/foss -name '*.apk' -path '*/release/*')
+
+      # Guards the IzzyOnDroid/F-Droid update path: a wrong or missing key here
+      # is unrecoverable for installed users, so fail the build rather than
+      # publish. Skipped when no keystore was available, e.g. on fork PRs.
+      # Regular runs have only the FOSS release APKs.
+      - name: Verify release signing certificate
+        if: ${{ steps.keystore.outputs.signed == 'true' }}
+        env:
+          EXPECTED_SIGNER_SHA256: ${{ steps.keystore.outputs.signer_sha256 }}
+        run: |
+          set -uo pipefail
+          apksigner=$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner -type f | sort -V | tail -1)
+          if [ -z "$apksigner" ]; then
+            echo "::error::apksigner was not found in the runner Android SDK."
+            exit 1
+          fi
+
+          apks=(
+            app/build/outputs/apk/foss/release/app-foss-universal-release.apk
+            app/build/outputs/apk/foss/release/app-foss-arm64-v8a-release.apk
+            app/build/outputs/apk/foss/release/app-foss-armeabi-v7a-release.apk
+          )
+
+          status=0
+          for apk in "${apks[@]}"
+          do
+            if [ ! -f "$apk" ]; then
+              echo "::error::Missing expected APK $apk"
+              status=1
+              continue
+            fi
+            actual=$("$apksigner" verify --print-certs "$apk" | grep -m1 'certificate SHA-256 digest' | awk '{print $NF}')
+            if [ "$actual" != "$EXPECTED_SIGNER_SHA256" ]; then
+              echo "::error::$(basename "$apk") is signed with '$actual', expected '$EXPECTED_SIGNER_SHA256'"
+              status=1
+            else
+              echo "OK $(basename "$apk") -> $actual"
+            fi
+          done
+          exit $status
+
+      # Unit tests run before R8; this reads the shrunk dex for Gson models and generic
+      # signatures R8 could have dropped (#996, #964).
+      - name: Check R8 output
+        shell: bash
+        run: |
+          shopt -s nullglob
+          apks=(
+            app/build/outputs/apk/foss/release/app-foss-arm64-v8a-release*.apk
+          )
+          test ${#apks[@]} -gt 0
+          python3 .github/scripts/release_apk_guard.py "${apks[@]}"
+
+      - name: Report individual APK sizes
+        shell: bash
+        run: |
+          shopt -s nullglob
+          apks=(
+            app/build/outputs/apk/foss/release/app-foss-universal-release*.apk
+            app/build/outputs/apk/foss/release/app-foss-arm64-v8a-release*.apk
+            app/build/outputs/apk/foss/release/app-foss-armeabi-v7a-release*.apk
+          )
+          expected=3
+
+          if (( ${#apks[@]} != expected )); then
+            printf 'Expected %d published APKs, found %d.\n' "$expected" "${#apks[@]}" >&2
+            exit 1
+          fi
+
+          {
+            echo '## Individual APK sizes'
+            echo
+            echo '| APK | Size | Exact bytes |'
+            echo '|---|---:|---:|'
+            for apk in "${apks[@]}"; do
+              bytes=$(stat --format='%s' "$apk")
+              size=$(awk -v bytes="$bytes" 'BEGIN { printf "%.2f MiB", bytes / 1048576 }')
+              printf '| `%s` | %s | %s |\n' "$(basename "$apk")" "$size" "$bytes"
+            done
+            echo
+            echo '> Release APKs are uploaded individually without compression; GitHub release APKs are built on tags only.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # No size gate: the APK now bundles the yt-dlp engine (library + ffmpeg), so it is well
+          # over the 30 MB F-Droid cap this gate was written for.
+
+      - name: Upload FOSS universal APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: vimo-foss-universal-release-apk
+          path: app/build/outputs/apk/foss/release/app-foss-universal-release*.apk
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Upload FOSS ARM64 APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: vimo-foss-arm64-release-apk
+          path: app/build/outputs/apk/foss/release/app-foss-arm64-v8a-release*.apk
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Upload FOSS ARMv7 APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: vimo-foss-armeabi-v7a-release-apk
+          path: app/build/outputs/apk/foss/release/app-foss-armeabi-v7a-release*.apk
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      # Crash reports name the R8 map id in every frame; the matching mapping turns them back into
+      # source lines with retrace. Kept longer than the APKs because reports arrive weeks later.
+      - name: Upload R8 mappings
+        uses: actions/upload-artifact@v7
+        with:
+          name: vimo-r8-mappings
+          path: app/build/outputs/mapping/*/mapping.txt
+          if-no-files-found: warn
+          retention-days: 90
+
+  # Apart from the tests job, which already takes up to 27 of its 45 minutes for two flavors.
+  auth_tests:
+    name: Auth unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Use CI Gradle properties
+        run: mkdir -p ~/.gradle && cp .github/ci-gradle.properties ~/.gradle/gradle.properties
+
+      # Read-only for the same reason as the checks job.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: true
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      # The same heaps as the tests job, for the same reason.
+      - name: Run auth unit tests
+        run: >
+          ./gradlew :app:testAuthDebugUnitTest :auth:core:jvmTest
+          --build-cache --stacktrace
+          -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
+          -Pkotlin.daemon.jvmargs="-Xmx8g -XX:MaxMetaspaceSize=1g"
+
+      - name: Upload auth unit test reports
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: auth-unit-test-reports
+          path: |
+            app/build/reports/tests/
+            auth/core/build/reports/tests/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  release:
+    name: Create Release
+    needs: [checks, tests, lint, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Download release APKs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: vimo-*-release-apk
+          path: dist/
+          merge-multiple: true
+
+      # vimo.apk and vimo-foss.apk are the universal builds and are a public
+      # contract: IzzyOnDroid matches release assets by file name, and the
+      # README links to them directly. Do not rename or drop them without
+      # first updating the IzzyOnDroid entry for aos.vimo.
+      - name: Rename APKs for release
+        run: |
+          set -euo pipefail
+          mv dist/app-foss-universal-release.apk     dist/vimo-foss.apk
+          mv dist/app-foss-arm64-v8a-release.apk     dist/vimo-foss-arm64-v8a.apk
+          mv dist/app-foss-armeabi-v7a-release.apk   dist/vimo-foss-armeabi-v7a.apk
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum vimo*.apk > checksums.txt
+          cat checksums.txt
+
+      - name: Get version from tag
+        id: get_version
+        run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+
+      - name: Validate release notes
+        env:
+          RELEASE_VERSION: ${{ steps.get_version.outputs.VERSION }}
+        run: |
+          test -s release-notes.md
+          grep -Fqx "# Vimo ${RELEASE_VERSION}" release-notes.md
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.get_version.outputs.VERSION }}
+          name: Vimo ${{ steps.get_version.outputs.VERSION }}
+          body_path: release-notes.md
+          generate_release_notes: false
+          files: |
+            dist/vimo-foss.apk
+            dist/vimo-foss-arm64-v8a.apk
+            dist/vimo-foss-armeabi-v7a.apk
+            dist/checksums.txt
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
