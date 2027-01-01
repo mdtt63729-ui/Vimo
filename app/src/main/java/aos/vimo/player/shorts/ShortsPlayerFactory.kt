@@ -1,0 +1,187 @@
+package aos.vimo.player.shorts
+
+import android.content.Context
+import android.util.Log
+import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.cache.Cache
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.session.MediaSession
+import aos.vimo.BuildConfig
+import aos.vimo.player.MediaButtonSessionCallback
+import aos.vimo.player.PlaybackPriority
+import aos.vimo.player.analytics.PlaybackAnalyticsLogger
+import aos.vimo.player.analytics.PlaybackSessionStats
+import aos.vimo.player.audio.eq.EqualizerAudioProcessor
+import aos.vimo.player.cache.StreamIdentityCacheKeyFactory
+import aos.vimo.player.config.PlayerConfig
+import aos.vimo.player.config.VideoSizeCap
+import aos.vimo.player.datasource.FakeStreamWall
+import aos.vimo.player.datasource.RefusedStreams
+import aos.vimo.player.datasource.ServerFallbackDataSource
+import aos.vimo.player.datasource.YouTubeHttpDataSource
+import aos.vimo.player.datasource.around
+import aos.vimo.player.factory.LoadControlFactory
+import aos.vimo.player.renderer.CustomRenderersFactory
+import aos.vimo.player.renderer.SpeedHold
+
+/** Builds what the Shorts pool runs on: its players, the cached data source and the one media session. */
+@OptIn(UnstableApi::class)
+internal object ShortsPlayerFactory {
+    private const val SESSION_ID = "vimo_shorts_session"
+    private const val TAG = "ShortsPlayerPool"
+    private const val STATS_TAG = "VimoPlaybackStats"
+
+    val MovieAudio: AudioAttributes =
+        AudioAttributes
+            .Builder()
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .setUsage(C.USAGE_MEDIA)
+            .build()
+
+    /** The network source of every reel; a stream YouTube refuses mid-play is swapped for the same file (#3130). */
+    fun networkDataSourceFactory(
+        appContext: Context,
+        refusedStreams: RefusedStreams,
+    ): DataSource.Factory {
+        val fakeWall = if (BuildConfig.DEBUG) FakeStreamWall.forDebugBuild(appContext) else null
+        val http = fakeWall.around(YouTubeHttpDataSource.Factory())
+        return refusedStreams.swappingIn(DefaultDataSource.Factory(appContext, ServerFallbackDataSource.Factory(http)))
+    }
+
+    fun cachedDataSourceFactory(
+        network: DataSource.Factory,
+        cache: Cache,
+    ): DataSource.Factory =
+        CacheDataSource
+            .Factory()
+            .setCache(cache)
+            .setCacheKeyFactory(StreamIdentityCacheKeyFactory)
+            .setUpstreamDataSourceFactory(network)
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+
+    fun mediaSession(
+        context: Context,
+        player: ExoPlayer,
+    ): MediaSession? =
+        try {
+            MediaSession
+                .Builder(context, player)
+                .setId(SESSION_ID)
+                .setCallback(MediaButtonSessionCallback)
+                .build()
+        } catch (e: Exception) {
+            Log.w(TAG, "Shorts MediaSession unavailable; media buttons will not reach the reel", e)
+            null
+        }
+
+    fun player(
+        context: Context,
+        equalizer: EqualizerAudioProcessor,
+        dataSourceFactory: DataSource.Factory,
+        preferredAudioLanguage: String,
+        slotVideoId: () -> String?,
+        onFirstFrame: () -> Unit,
+        isActiveSlot: () -> Boolean,
+        speedHold: SpeedHold,
+    ): ExoPlayer {
+        // The device cap is landscape; a Short is portrait, so its axes swap.
+        val (maxVideoWidth, maxVideoHeight) = VideoSizeCap.forDevice(context).let { it.maxHeight to it.maxWidth }
+
+        val loadControl = InactiveSlotLoadControl(LoadControlFactory.forShorts(), isActiveSlot)
+
+        val trackSelector =
+            DefaultTrackSelector(
+                context,
+                AdaptiveTrackSelection.Factory(),
+            ).apply {
+                val builder =
+                    buildUponParameters()
+                        .setPreferredVideoMimeTypes(*PlayerConfig.PREFERRED_VIDEO_MIME_TYPES)
+                        .setAllowVideoMixedMimeTypeAdaptiveness(true)
+                        .setForceHighestSupportedBitrate(false)
+                        .setViewportSizeToPhysicalDisplaySize(context, true)
+                        .setMaxVideoSize(maxVideoWidth, maxVideoHeight)
+                        // Captions are switched on for the reel on screen only.
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+
+                if (preferredAudioLanguage != "original" && preferredAudioLanguage.isNotEmpty()) {
+                    builder.setPreferredAudioLanguage(preferredAudioLanguage)
+                }
+
+                setParameters(builder.build())
+            }
+
+        // One processor per pooled player: they are all live at once and each keeps its own filter history.
+        val renderersFactory =
+            CustomRenderersFactory(context, arrayOf(equalizer), speedHold = speedHold)
+                .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+                .setEnableDecoderFallback(true)
+
+        return ExoPlayer
+            .Builder(context, renderersFactory)
+            .setTrackSelector(trackSelector)
+            .setAudioAttributes(MovieAudio, false)
+            .setHandleAudioBecomingNoisy(true)
+            .setLoadControl(loadControl)
+            .setPriorityTaskManager(PlaybackPriority.tasks)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+            .build()
+            .apply {
+                repeatMode = Player.REPEAT_MODE_ONE
+                playWhenReady = false
+                videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
+                addAnalyticsListener(PlaybackAnalyticsLogger(TAG) { slotVideoId() })
+                if (BuildConfig.DEBUG) {
+                    val player = this
+                    addAnalyticsListener(
+                        PlaybackSessionStats(
+                            STATS_TAG,
+                            { (player.bufferedPosition - player.currentPosition).coerceAtLeast(0) },
+                            slotVideoId,
+                        ),
+                    )
+                }
+                addListener(
+                    object : Player.Listener {
+                        override fun onRenderedFirstFrame() {
+                            ShortsStartupTrace.onFirstFrame(slotVideoId())
+                            onFirstFrame()
+                        }
+
+                        // Per slot: the pool's own current id is set after playWhenReady, and this fires inside it.
+                        override fun onIsPlayingChanged(isPlaying: Boolean) {
+                            if (isPlaying) ShortsStartupTrace.onPlaying(slotVideoId())
+                        }
+
+                        override fun onPlaybackStateChanged(playbackState: Int) {
+                            ShortsStartupTrace.onState(
+                                slotVideoId(),
+                                when (playbackState) {
+                                    Player.STATE_IDLE -> "IDLE"
+                                    Player.STATE_BUFFERING -> "BUFFERING"
+                                    Player.STATE_READY -> "READY"
+                                    else -> "ENDED"
+                                },
+                            )
+                        }
+
+                        override fun onPlayerError(error: PlaybackException) {
+                            ShortsStartupTrace.onState(slotVideoId(), "ERROR ${error.errorCodeName}: ${error.message}")
+                        }
+                    },
+                )
+            }
+    }
+}
