@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <style name="Theme.Vimo" parent="android:Theme.Material.Light.NoActionBar">
+        <!-- Enable edge-to-edge -->
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+        <item name="android:enforceStatusBarContrast">false</item>
+        <!-- The window is a platform Light theme whatever Vimo's own theme is, so a system or MIUI
+             dark mode would otherwise invert what Compose already drew dark or light (#1517). -->
+        <item name="android:forceDarkAllowed" tools:targetApi="q">false</item>
+    </style>
+
+    <!-- The platform splash. Before Android 13 it follows the system night mode; from 13 on,
+         SplashController picks one of the styles below so each launch matches the app theme
+         and launcher icon the user chose. -->
+    <style name="Theme.Vimo.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/splash_background</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_splash_logo</item>
+        <item name="postSplashScreenTheme">@style/Theme.Vimo</item>
+    </style>
+
+    <style name="Theme.Vimo.Starting.Light">
+        <item name="windowSplashScreenBackground">@color/splash_background_light</item>
+    </style>
+
+    <style name="Theme.Vimo.Starting.Dark">
+        <item name="windowSplashScreenBackground">@color/splash_background_dark</item>
+    </style>
+
+    <style name="Theme.Vimo.Starting.Black">
+        <item name="windowSplashScreenBackground">@color/splash_background_black</item>
+    </style>
+
+</resources>
+

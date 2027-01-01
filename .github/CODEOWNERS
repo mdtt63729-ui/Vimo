@@ -1,0 +1,17 @@
+# Default owner for everything in the repository.
+* @mdtt63729-ui
+
+# Release, signing, and CI paths. Changes here can break the published
+# IzzyOnDroid/F-Droid artifacts, so they always need an explicit review.
+/.github/workflows/    @mdtt63729-ui
+/.github/dependabot.yml @mdtt63729-ui
+/app/build.gradle.kts  @mdtt63729-ui
+/build.gradle.kts      @mdtt63729-ui
+/gradle/               @mdtt63729-ui
+/fastlane/             @mdtt63729-ui
+
+# Project policy documents.
+/CLAUDE.md             @mdtt63729-ui
+/AGENTS.md             @mdtt63729-ui
+/CONTRIBUTING.md       @mdtt63729-ui
+/SECURITY.md           @mdtt63729-ui
