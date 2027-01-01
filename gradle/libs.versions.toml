@@ -1,7 +1,7 @@
 [versions]
 agp = "9.5.1"
 kotlin = "2.4.10"
-coreKtx = "1.19.0"
+coreKtx = "1.20.0"
 conscrypt = "2.6.1"
 bouncycastle = "1.86"
 kotlinBip39 = "1.0.9"
