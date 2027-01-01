@@ -2,7 +2,7 @@
 agp = "9.5.1"
 kotlin = "2.4.10"
 coreKtx = "1.19.0"
-conscrypt = "2.6.1"
+conscrypt = "2.10.0"
 bouncycastle = "1.86"
 kotlinBip39 = "1.0.9"
 activityCompose = "1.13.0"
