@@ -51,7 +51,7 @@ camerax = "1.6.1"
 zxingCore = "3.5.4"
 robolectric = "4.16.1"
 # The SDK 34 image Robolectric 4.16.1 runs every @Config(sdk = [34]) test on; changes with the version above.
-robolectricAndroidAll = "14-robolectric-10818077-i7"
+robolectricAndroidAll = "17-robolectric-16653203-i7"
 androidxTestCore = "1.7.0"
 
 [libraries]
