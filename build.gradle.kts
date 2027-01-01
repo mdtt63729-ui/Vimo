@@ -15,7 +15,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization") version "2.4.10" apply false
     alias(libs.plugins.ksp) apply false
     alias(libs.plugins.android.test) apply false
-    id("androidx.baselineprofile") version "1.5.0-rc01" apply false
+    id("androidx.baselineprofile") version "1.6.0-alpha04" apply false
     id("com.diffplug.spotless") version "8.10.0"
     alias(libs.plugins.room) apply false
 }
