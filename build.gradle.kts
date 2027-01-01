@@ -16,7 +16,7 @@ plugins {
     alias(libs.plugins.ksp) apply false
     alias(libs.plugins.android.test) apply false
     id("androidx.baselineprofile") version "1.5.0-rc01" apply false
-    id("com.diffplug.spotless") version "8.10.0"
+    id("com.diffplug.spotless") version "8.12.0"
     alias(libs.plugins.room) apply false
 }
 
